@@ -56,7 +56,26 @@ MCP 服务器不在每个 agent 里各配一份，由 magpie 的 hub 统一定�
 
 所有 agent 的模型都走 magpie，单一出口 `127.0.0.1:3425`。换模型、加模型、调档位只动 magpie，不手改任何 agent 的配置。agent 侧看到的是一个个中文路由组，比如"日常·DGX 优先·可转公司与 MarsAPI"，组后面才是具体的上游。
 
-上游池子现在挂着这些：家庭 DGX 推理机、公司私有推理、MarsAPI 备用、本地压缩侧车（管上下文压缩和应急推理）、官方订阅、免费池。一个路由组就是一条故障转移链，按顺序试：
+上游池子现在挂着这些：家庭 DGX 推理机、公司私有推理、MarsAPI 备用、本地压缩侧车（管上下文压缩和应急推理）、官方订阅、免费池。
+
+### 路由组怎么配
+
+组的创建和修改走 CLI，一条命令一个组：
+
+```bash
+magpie group add 日常组 \
+  models=home-dgx/qwen4-35b-a3b,qwen3-6-256k/qwen4-35b-a3b,marsapi/DeepSeek-V4.1-Flash-1017 \
+  routing=order stays=turn
+magpie group set stable-daily context=262144 compact=130000
+magpie group stable-daily        # 看单个组的全部字段
+magpie groups                   # 列全部组
+```
+
+`routing` 可选 smart、order、rotate、usage、pace、weight、fast、cheap、drain 等十几种策略，我全部用的 `order`：按 members 顺序试，第一个超时或报错就落第二个。不用 smart 不是因为 smart 不好，是因为 order 的行为可以口算——链上谁先谁后、挂了落谁，写组的时候就是确定的，排查时不用猜网关为什么换了模型。
+
+成员写法是 `上游/模型`，可以带档位后缀：`home-dgx/qwen4-35b-a3b:low+max` 表示这个成员只暴露 low 和 max 两档，`dgx-fast-guard/dgx-fast-guard:low` 是单档成员。组的 `levels` 字段再收一道，声明这个组对外只开哪些档：快速组只开 `low,max`，家庭开发运维组只开 `xhigh`，公司组开满四档。档位收在组这一层，agent 选了组就不会碰到无效档位。
+
+一个组的完整字段长这样（日常组，线上原样）：
 
 ```json
 {
@@ -66,27 +85,50 @@ MCP 服务器不在每个 agent 里各配一份，由 magpie 的 hub 统一定�
     "home-dgx/qwen4-35b-a3b",
     "qwen3-6-256k/qwen4-35b-a3b",
     "marsapi/DeepSeek-V4.1-Flash-1017",
+    "marsapi/GLM-5.3-Flash-W8A8-cache:high",
     "group/context-recovery",
     "context-summarizer/summary:low"
   ],
   "routing": "order",
   "affinity": "turn",
+  "firstToken": 120,
+  "patience": -1,
+  "rules": [
+    { "use": "context-summarizer/summary:low", "useEffort": "low", "compact": true }
+  ],
   "context": 262144,
   "compact": 130000,
-  "rules": [{ "use": "context-summarizer/summary:low", "compact": true }]
+  "output": 65536,
+  "levels": ["none", "low", "high", "xhigh", "max"]
 }
 ```
 
-几个设计点：
+字段逐个说：
 
-- **成员里可以嵌组**。`group/context-recovery` 出现在成员列表里，组可以当组件用，恢复链和压缩链不用每个组重抄一遍。
-- **规则做兜底**。上下文顶到压缩线自动走压缩侧车；某个组里写了"effort 为 off 时换低档成员"，专治上游拒高档位的毛病。
-- **组按场景切**。日常、快速、批量、视觉、复杂推理、长文、免费池、纯公司、纯家庭，各是一个组。agent 选组不选模型，模型换了组不用动。
-- **下游是镜像**。WorkBuddy 的 models.json 里 52 个条目，51 个来自 magpie，剩下一个是它自己的直连。在 magpie 加一档，它的列表跟着变，没有第二份真相。
+- **members**：故障转移链，顺序即优先级。成员里可以嵌组，`group/context-recovery` 就出现在成员列表里，恢复链和压缩链当组件用，不用每个组重抄。
+- **affinity=turn**：同一轮对话钉在同一个成员上。这是为了前缀缓存：多轮 agent 请求的 system 提示和工具定义重复度极高，换成员等于缓存全废。网关的亲和表按会话记录钉在谁身上、第几轮、写了多少缓存，实测一个批量会话能连续钉住三十多轮。
+- **firstToken**：首 token 延迟预算，单位毫秒。快速组给 120，日常组 120，复杂组 240，恢复组 300，家庭开发运维组给到 600。超了预算就判这个成员这一跳失败，落下一个。延迟不是靠人盯的，是写进组里的路由条件。
+- **patience**：等待耐心，-1 是不额外等，配合 firstToken 用。
+- **context/compact**：组声明的上下文窗口和压缩线。日常组 256K 窗口、130K 压缩线，公司组窗口给到 1M、压缩线 196K。超过压缩线触发 rules 里的压缩规则。
+- **rules**：条件路由。上面这条是"压满就走压缩侧车、用 low 档"；快速组里还有一条"输入顶到 160K token 就换守卫成员"，一条"effort 为 off 时换低档成员"——专治上游拒高档位的毛病。where 子句能按请求字段判，规则写在组里，不写在 agent 里。
+- **off**：手动停用的成员名单。免费池 24 个成员里 21 个在 off 名单里，只留一个在跑，额度受限的池子默认半休眠。
+- **unlists**：组不进模型列表，只给指定 agent 用。
 
-模型能力不按名字推断。effort 档位、图片、强制工具调用，逐模型实测过再进组：有的上游拒 high 以上，有的图片已经关了，名字看不出来。新模型接入走一个固定的验收技能跑编排，过了才进池。
+组之外还有两层开关。上游级别有 `magpie provider fallback <id> <provider/model>…`，声明这个上游没额度或挂了就落谁，这是上游自己的兜底，和组内顺序是两回事。展示级别有 `magpie visible`，控制每个 agent 看得见哪些模型，新模型默认不勾就不出现，勾了才上架。
+
+### 组怎么切
+
+现在 17 个组，切法是按场景和预算，不是按模型：日常、快速、批量、视觉、复杂推理、长文、免费池、纯公司、纯家庭各一个组，另有恢复、压缩、守卫这些组件组。agent 选组不选模型，模型换了组不用动；上游换了，改的也是组的成员列表。
+
+模型能力不按名字推断。effort 档位、图片、强制工具调用，逐模型实测过再进组：有的上游拒 high 以上，有的图片已经关了，名字看不出来。新模型接入走一个固定的验收技能跑编排，过了才进池，进池先进 off 名单观察，稳定了再放出来。
 
 上下文爆窗的救济顺序也写进了组：先收敛工具输出，再走压缩侧车，最后才考虑长上下文组。这个顺序是踩过坑定的，长上下文组贵，能不用就不用。
+
+### 决策留痕
+
+每次请求网关都落一条结构化日志：会话、组快照、实际落到的上游、进出 token 数。亲和表和轮次规则表另外记"这个会话钉在谁身上、第几轮、输入多大"。这意味着"为什么这单走了 MarsAPI 没走 DGX"是能查的，不用靠猜。路由组改完，看这两张表就能确认策略真的按写的执行了。
+
+下游全是镜像。WorkBuddy 的 models.json 里 52 个条目，51 个来自 magpie，剩下一个是它自己的直连。在 magpie 加一档，它的列表跟着变，没有第二份真相。
 
 ## 对接第三方模型 API 的账本
 

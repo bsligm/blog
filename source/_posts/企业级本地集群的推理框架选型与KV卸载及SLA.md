@@ -38,7 +38,7 @@ copyright: true
 
 目标模型的量化格式或架构不在官方矩阵里时，LMDeploy 的 TurboMind 会回落，此时它的优势不成立。先过功能兼容矩阵，再做同条件 benchmark。
 
-显存比例参数不可横向比较。vLLM 的 `gpu_memory_utilization` 默认 0.92 是总显存中引擎可用比例，权重、激活、KV 都从里面分；TensorRT-LLM 的 `free_gpu_memory_fraction` 默认 0.9 是加载权重并试跑测出峰值后剩余显存的比例；LMDeploy 的 `cache_max_entry_count` 默认 0.8 是加载权重后空闲显存比例；SGLang 的 `mem_fraction_static` 默认不设，按显存、分块预填充长度和 CUDA Graph 档位自动算。判断能放下多少 KV，看各自启动日志打印的 token 容量。
+显存比例参数不可横向比较。vLLM 的 `gpu_memory_utilization` 默认 0.92 是总显存中引擎可用比例，权重、激活、KV 都从里面分；TensorRT-LLM 的 `free_gpu_memory_fraction` 默认 0.9 是加载权重并试跑测出峰值后剩余显存的比例；LMDeploy 的 `cache_max_entry_count` 默认 0.8 是加载权重后空闲显存比例；SGLang 的 `mem_fraction_static` 默认不设，按显存、分块预填充长度和 CUDA Graph 档位自动算。判断能放下多少 KV，看各自启动日志打印的 token 容量，预算算法见[大模型部署的并行策略选型](/2026/12/26/大模型部署的并行策略选型/)的显存预算一节。
 
 参数漂移是常态。vLLM 与 SGLang 每两三周一个正式版，改名和默认值变化常见，例如 SGLang 的 `--enable-dp-attention` 已废弃，改用 `--attn-dp-size`。
 
@@ -52,7 +52,7 @@ copyright: true
 
 ## 并行策略
 
-四种框架都支持 TP、PP、DP，差异在实现边界。
+四种框架都支持 TP、PP、DP，差异在实现边界。维度本身的定义、单机与集群该选哪个、以及按模型权重大小的对照，写在[大模型部署的并行策略选型](/2026/12/26/大模型部署的并行策略选型/)，这里只讲框架之间的差别。
 
 vLLM 在 TP>1 时由 EngineCore 通过共享内存环形缓冲把每步广播到每 GPU 一个 worker 进程；调度器在 EngineCore 内检查 EOS、stop token 和 max_tokens；detokenization 与 stop 串匹配在前端 OutputProcessor。注意力在一个 TP 组内做数据并行，每组一个调度器，前馈层保持张量并行。
 
